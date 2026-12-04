@@ -15,14 +15,20 @@
  */
 
 // ------------------------------------------------------------------ settings
-const SITE_TITLE      = 'Photo Albums';
-const THUMB_SIZE      = 480;     // longest edge of grid thumbnails, px
-const THUMB_QUALITY   = 80;      // JPEG quality for thumbnails
-const THUMB_DIR       = '.thumbs'; // cache folder, created next to this file
-const SLIDE_SECONDS   = 5;       // slideshow delay for photos (videos play to the end)
-const NEW_BADGE_DAYS  = 7;       // albums changed within this many days get a "New" badge
-const SORT_ALBUMS     = 'newest'; // 'newest' (recently uploaded first) or 'name'
-const PASSWORD        = '';      // set a password to require login, '' = public
+// Put your own values in config.php next to this file (see config.sample.php).
+// Anything set there wins over the defaults below, and survives updates to index.php.
+if (is_file(__DIR__ . '/config.php')) require __DIR__ . '/config.php';
+
+defined('SITE_TITLE')     || define('SITE_TITLE', 'Jones Clan Albums');
+defined('THUMB_SIZE')     || define('THUMB_SIZE', 480);       // longest edge of grid thumbnails, px
+defined('THUMB_QUALITY')  || define('THUMB_QUALITY', 80);     // JPEG quality for thumbnails
+defined('THUMB_DIR')      || define('THUMB_DIR', '.thumbs');  // cache folder, created next to this file
+defined('SLIDE_SECONDS')  || define('SLIDE_SECONDS', 5);      // slideshow delay for photos (videos play to the end)
+defined('NEW_BADGE_DAYS') || define('NEW_BADGE_DAYS', 7);     // albums changed within this many days get a "New" badge
+defined('SORT_ALBUMS')    || define('SORT_ALBUMS', 'newest'); // 'newest' (recently uploaded first) or 'name'
+defined('PASSWORD')       || define('PASSWORD', '');          // password everyone needs to view, '' = public
+// Admin (delete and send). Set it with set-admin-password.sh; '' = no admin login.
+defined('ADMIN_PASSWORD_HASH') || define('ADMIN_PASSWORD_HASH', '');
 
 const IMAGE_EXT = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp'];
 const VIDEO_EXT = ['mp4', 'm4v', 'webm', 'mov', 'ogv'];
@@ -32,21 +38,67 @@ const SKIP_DIRS = [THUMB_DIR, 'cgi-bin', '@eaDir', '__MACOSX'];
 $BASE = realpath(__DIR__);
 @ini_set('memory_limit', '512M');
 
-if (PASSWORD !== '') {
+// Sessions are only started for people who log in, so ordinary visitors get no cookie.
+const SESSION_NAME = 'gallery_session';
+function start_session() {
+    if (session_status() === PHP_SESSION_ACTIVE) return;
+    $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+          || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+    session_name(SESSION_NAME);
+    session_set_cookie_params(['path' => '/', 'httponly' => true, 'secure' => $https, 'samesite' => 'Lax']);
     session_start();
-    if (isset($_POST['password'])) {
-        if (hash_equals(PASSWORD, (string)$_POST['password'])) {
-            session_regenerate_id(true);
-            $_SESSION['gallery_ok'] = true;
-            header('Location: ' . strtok($_SERVER['REQUEST_URI'], '#'));
-            exit;
-        }
-        $loginError = true;
-    }
-    if (empty($_SESSION['gallery_ok'])) {
-        render_login(!empty($loginError));
+    if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(16));
+}
+if (PASSWORD !== '' || isset($_COOKIE[SESSION_NAME]) || isset($_POST['action'])) start_session();
+
+$IS_ADMIN  = ADMIN_PASSWORD_HASH !== '' && !empty($_SESSION['gallery_admin']);
+$CAN_VIEW  = PASSWORD === '' || $IS_ADMIN || !empty($_SESSION['gallery_ok']);
+$action    = $_POST['action'] ?? '';
+
+function csrf_ok() {
+    return isset($_POST['csrf'], $_SESSION['csrf']) && hash_equals($_SESSION['csrf'], (string)$_POST['csrf']);
+}
+function back_url() {
+    $b = (string)($_POST['back'] ?? '?');
+    return ($b !== '' && $b[0] === '?') ? $b : '?';
+}
+
+if ($action === 'login') {
+    $pw = (string)($_POST['password'] ?? '');
+    if (ADMIN_PASSWORD_HASH !== '' && password_verify($pw, ADMIN_PASSWORD_HASH)) {
+        session_regenerate_id(true);
+        $_SESSION['gallery_admin'] = true;
+        $_SESSION['gallery_ok'] = true;
+        header('Location: ' . back_url());
         exit;
     }
+    if (PASSWORD !== '' && hash_equals(PASSWORD, $pw)) {
+        session_regenerate_id(true);
+        $_SESSION['gallery_ok'] = true;
+        header('Location: ' . back_url());
+        exit;
+    }
+    sleep(1); // slow down password guessing
+    render_login(true, isset($_GET['login']));
+    exit;
+}
+
+if ($action === 'logout' && csrf_ok()) {
+    $_SESSION = [];
+    session_destroy();
+    setcookie(SESSION_NAME, '', ['expires' => time() - 3600, 'path' => '/']);
+    header('Location: ' . back_url());
+    exit;
+}
+
+if (isset($_GET['login']) && !$IS_ADMIN) {
+    render_login(false, true);
+    exit;
+}
+
+if (!$CAN_VIEW) {
+    render_login(false, false);
+    exit;
 }
 
 // ------------------------------------------------------------------ helpers
@@ -158,6 +210,47 @@ if (isset($_GET['thumb'])) {
     exit;
 }
 
+function thumb_cache_file($abs) {
+    global $BASE;
+    $key = md5(rel_of($abs) . '|' . filemtime($abs) . '|' . filesize($abs) . '|' . THUMB_SIZE);
+    return $BASE . '/' . THUMB_DIR . '/' . substr($key, 0, 2) . '/' . $key . '.jpg';
+}
+
+// ------------------------------------------------------------------ admin: delete
+if ($action === 'delete') {
+    header('Content-Type: application/json');
+    if (!$IS_ADMIN || !csrf_ok()) {
+        http_response_code(403);
+        echo json_encode(['error' => 'Your admin login has expired. Reload the page and log in again.']);
+        exit;
+    }
+    $files = $_POST['files'] ?? [];
+    if (!is_array($files)) $files = [$files];
+    $deleted = 0; $failed = [];
+    foreach ($files as $rel) {
+        $abs = safe_path((string)$rel);
+        if ($abs === null || !is_file($abs) || !(is_image($abs) || is_video($abs))) {
+            $failed[] = basename((string)$rel);
+            continue;
+        }
+        $thumb = thumb_cache_file($abs);
+        if (@unlink($abs)) {
+            $deleted++;
+            if (is_file($thumb)) @unlink($thumb);
+        } else {
+            $failed[] = basename($abs);
+        }
+    }
+    $out = ['deleted' => $deleted, 'failed' => $failed];
+    if ($failed) {
+        $out['error'] = 'Could not delete: ' . implode(', ', array_slice($failed, 0, 10))
+            . (count($failed) > 10 ? ' and ' . (count($failed) - 10) . ' more' : '')
+            . '. The web server needs write permission on the album folder.';
+    }
+    echo json_encode($out);
+    exit;
+}
+
 function serve_thumb($rel) {
     global $BASE;
     $abs = safe_path($rel);
@@ -168,9 +261,8 @@ function serve_thumb($rel) {
     if (!$canResize) { redirect_original($rel); }
 
     $mtime = filemtime($abs);
-    $key   = md5(rel_of($abs) . '|' . $mtime . '|' . filesize($abs) . '|' . THUMB_SIZE);
     $cacheDir = $BASE . '/' . THUMB_DIR;
-    $cacheFile = $cacheDir . '/' . substr($key, 0, 2) . '/' . $key . '.jpg';
+    $cacheFile = thumb_cache_file($abs);
 
     if (is_file($cacheFile)) { send_jpeg_file($cacheFile, $mtime); }
 
@@ -263,6 +355,7 @@ foreach ($scan['media'] as $name) {
     $items[] = [
         'type'  => $video ? 'video' : 'image',
         'src'   => file_url($rel),
+        'rel'   => $rel,
         'thumb' => $video ? null : thumb_url($rel, $mtime),
         'name'  => $name,
         'mime'  => $video ? video_mime($name) : null,
@@ -298,23 +391,36 @@ function count_label($photos, $videos, $subs = 0) {
 }
 
 // ------------------------------------------------------------------ login page
-function render_login($error) { ?>
+function render_login($error, $adminMode) {
+    $back = (string)($_POST['back'] ?? $_GET['back'] ?? '?');
+    if ($back === '' || $back[0] !== '?') $back = '?';
+    $notSetUp = $adminMode && ADMIN_PASSWORD_HASH === '';
+    ?>
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
-<title><?= h(SITE_TITLE) ?></title>
+<title><?= h(($adminMode ? 'Admin login · ' : '') . SITE_TITLE) ?></title>
 <style>
   body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111;color:#eee;font:16px system-ui,sans-serif}
-  form{background:#1c1c1c;padding:2rem;border-radius:12px;display:grid;gap:.75rem;width:min(320px,90vw)}
+  form{background:#1c1c1c;padding:2rem;border-radius:12px;display:grid;gap:.75rem;width:min(340px,90vw)}
   input,button{font:inherit;padding:.7rem;border-radius:8px;border:1px solid #333;background:#111;color:#eee}
   button{background:#e8e8e8;color:#111;border:0;cursor:pointer;font-weight:600}
-  .err{color:#ff8a80;font-size:.9rem}
+  .err{color:#ff8a80;font-size:.9rem} .muted{color:#999;font-size:.9rem;margin:0}
+  a{color:#bbb;font-size:.9rem;text-align:center} code{color:#ffd166}
 </style></head><body>
 <form method="post">
-  <h1 style="margin:0 0 .5rem;font-size:1.3rem"><?= h(SITE_TITLE) ?></h1>
-  <input type="password" name="password" placeholder="Password" autofocus required>
-  <?php if ($error): ?><div class="err">Wrong password.</div><?php endif ?>
-  <button>Open</button>
+  <h1 style="margin:0 0 .25rem;font-size:1.3rem"><?= h(SITE_TITLE) ?></h1>
+  <?php if ($notSetUp): ?>
+    <p class="muted">Admin login isn't set up yet. On the server, run <code>./set-admin-password.sh</code> in the gallery folder.</p>
+  <?php else: ?>
+    <?php if ($adminMode): ?><p class="muted">Admin login</p><?php endif ?>
+    <input type="hidden" name="action" value="login">
+    <input type="hidden" name="back" value="<?= h($back) ?>">
+    <input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required>
+    <?php if ($error): ?><div class="err">Wrong password.</div><?php endif ?>
+    <button><?= $adminMode ? 'Log in' : 'Open' ?></button>
+  <?php endif ?>
+  <?php if ($adminMode && PASSWORD === ''): ?><a href="<?= h($back) ?>">Back to albums</a><?php endif ?>
 </form></body></html>
 <?php }
 ?>
@@ -325,9 +431,11 @@ function render_login($error) { ?>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex">
 <title><?= h($pageTitle) ?></title>
+<script>try { document.documentElement.dataset.view = localStorage.getItem('albumView') === 'list' ? 'list' : 'grid'; } catch (e) {}</script>
 <style>
   :root{--bg:#0f0f10;--panel:#1a1a1c;--line:#2a2a2d;--text:#ececec;--muted:#9a9aa0;--accent:#ffd166;--gap:6px}
   *{box-sizing:border-box}
+  [hidden]{display:none!important}
   html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
   a{color:inherit;text-decoration:none}
   header{position:sticky;top:0;z-index:5;background:rgba(15,15,16,.88);backdrop-filter:blur(10px);
@@ -389,6 +497,54 @@ function render_login($error) { ?>
   .lb.idle .bar,.lb.idle .nav{opacity:0}
   .lb.idle{cursor:none}
   @media (hover:none){.lb .nav{display:none}}
+
+  /* Grid / list switch */
+  .seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:2px}
+  .seg button{background:none;border:0;color:var(--muted);border-radius:999px;padding:.35rem .7rem;cursor:pointer;
+              display:inline-flex;align-items:center;gap:.35rem;font:inherit;font-size:.85rem}
+  .seg button svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round}
+  .seg button[aria-pressed=true]{background:#2e2e32;color:var(--text)}
+  [data-view=list] .albums{grid-template-columns:1fr;gap:0;background:var(--panel);border-radius:12px;overflow:hidden;max-width:900px}
+  [data-view=list] .album{border-radius:0;border-bottom:1px solid var(--line);transform:none}
+  [data-view=list] .album:last-child{border-bottom:0}
+  [data-view=list] .album:hover{background:#222226}
+  [data-view=list] .album .cover{display:none}
+  [data-view=list] .album .info{display:flex;align-items:baseline;gap:1rem;padding:.8rem 1rem}
+  [data-view=list] .album .title{flex:1;min-width:0}
+  [data-view=list] .album .count{flex:none;font-size:.8rem}
+  .album .title .new{display:none;background:var(--accent);color:#111;font-size:.65rem;font-weight:700;padding:.1rem .4rem;border-radius:999px;margin-left:.5rem;vertical-align:middle}
+  [data-view=list] .album .title .new{display:inline}
+  @media (max-width:520px){[data-view=list] .album .count{display:none}}
+
+  /* Admin */
+  .lock{color:var(--muted);display:inline-grid;place-items:center;width:34px;height:34px;border-radius:50%}
+  .lock:hover{color:var(--text);background:var(--panel)}
+  .lock svg,.btn svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .admin-tag{font-size:.72rem;font-weight:700;letter-spacing:.05em;color:#111;background:var(--accent);border-radius:999px;padding:.15rem .55rem}
+  .btn.danger{color:#ff8a80} .btn.danger:hover{background:#3a1f1f}
+  .btn[disabled]{opacity:.45;cursor:default}
+  .selbar{position:sticky;top:var(--hdr,60px);z-index:4;display:none;align-items:center;gap:.6rem;flex-wrap:wrap;
+          background:#232327;border-bottom:1px solid var(--line);padding:.6rem clamp(1rem,3vw,2rem)}
+  body.selecting .selbar{display:flex}
+  .selbar .n{flex:1;font-weight:600}
+  body.selecting .tile{cursor:pointer}
+  body.selecting .tile::after{content:"";position:absolute;top:.4rem;left:.4rem;width:22px;height:22px;border-radius:50%;
+          border:2px solid #fff;background:rgba(0,0,0,.3);box-shadow:0 0 3px rgba(0,0,0,.6)}
+  body.selecting .tile.sel::after{background:var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M5 12l5 5 9-10' fill='none' stroke='%23111' stroke-width='3'/%3E%3C/svg%3E") center/14px no-repeat;border-color:var(--accent)}
+  body.selecting .tile.sel img,body.selecting .tile.sel video{opacity:.6;transform:scale(.92)}
+  @media (max-width:640px){
+    header{gap:.5rem}
+    body:has(#selectBtn) .crumbs,body:has(#playAll) .crumbs{flex-basis:100%}
+    header .meta{display:none}
+    .btn{padding:.4rem .75rem}
+    .selbar{gap:.4rem}
+    .selbar .n{flex-basis:100%;white-space:nowrap}
+  }
+  dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;padding:1.4rem;width:min(520px,92vw)}
+  dialog::backdrop{background:rgba(0,0,0,.6)}
+  dialog h3{margin:0 0 .4rem;font-size:1.1rem} dialog p{margin:0 0 .8rem;color:var(--muted);font-size:.9rem}
+  dialog textarea{width:100%;height:120px;background:#111;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:.6rem;font:12px ui-monospace,monospace;resize:vertical}
+  dialog .row{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.9rem;justify-content:flex-end}
 </style>
 </head>
 <body>
@@ -406,7 +562,44 @@ function render_login($error) { ?>
       <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 1l9 5-9 5z" fill="currentColor"/></svg> Slideshow
     </button>
   <?php endif ?>
+  <?php if ($subAlbums): ?>
+    <div class="seg" role="group" aria-label="Album view">
+      <button type="button" data-view="grid" title="Gallery view"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/></svg>Gallery</button>
+      <button type="button" data-view="list" title="List view"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>List</button>
+    </div>
+  <?php endif ?>
+  <?php if ($IS_ADMIN): ?>
+    <?php if ($items): ?>
+      <button class="btn" id="selectBtn" type="button">
+        <svg class="i" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 12l3 3 5-6"/></svg> Select
+      </button>
+    <?php endif ?>
+    <span class="admin-tag">ADMIN</span>
+    <form method="post" style="margin:0">
+      <input type="hidden" name="action" value="logout">
+      <input type="hidden" name="csrf" value="<?= h($_SESSION['csrf']) ?>">
+      <input type="hidden" name="back" value="<?= h('?' . ($_SERVER['QUERY_STRING'] ?? '')) ?>">
+      <button class="btn" type="submit">Log out</button>
+    </form>
+  <?php else: ?>
+    <a class="lock" href="<?= h('?login=1&back=' . rawurlencode('?' . ($_SERVER['QUERY_STRING'] ?? ''))) ?>" title="Admin login" aria-label="Admin login">
+      <svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+    </a>
+  <?php endif ?>
 </header>
+<?php if ($IS_ADMIN && $items): ?>
+<div class="selbar" id="selbar">
+  <span class="n" id="selCount">0 selected</span>
+  <button class="btn" type="button" id="selAll">Select all</button>
+  <button class="btn" type="button" id="selSend" disabled>
+    <svg class="i" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-3-7z"/></svg> Send
+  </button>
+  <button class="btn danger" type="button" id="selDelete" disabled>
+    <svg class="i" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg> Delete
+  </button>
+  <button class="btn" type="button" id="selCancel">Done</button>
+</div>
+<?php endif ?>
 
 <main>
   <?php if (!empty($notFound)): ?>
@@ -430,7 +623,7 @@ function render_login($error) { ?>
             <?php if ($isNew): ?><span class="badge">NEW</span><?php endif ?>
           </div>
           <div class="info">
-            <div class="title"><?= h($a['name']) ?></div>
+            <div class="title"><?= h($a['name']) ?><?php if ($isNew): ?><span class="new">NEW</span><?php endif ?></div>
             <div class="count"><?= h(count_label($a['photos'], $a['videos'], $a['subs'])) ?> · <?= h(date('M j, Y', $a['mtime'])) ?></div>
           </div>
         </a>
@@ -468,6 +661,10 @@ function render_login($error) { ?>
   <div class="bar">
     <span class="name" id="lbName"></span>
     <button class="ib" id="lbPlay" title="Slideshow (space)"><svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg></button>
+    <?php if ($IS_ADMIN): ?>
+    <button class="ib" id="lbSend" title="Send"><svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-3-7z"/></svg></button>
+    <button class="ib" id="lbDelete" title="Delete"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg></button>
+    <?php endif ?>
     <a class="ib" id="lbDl" title="Download" download><svg viewBox="0 0 24 24"><path d="M12 3v13M6 11l6 6 6-6M4 21h16"/></svg></a>
     <button class="ib" id="lbFs" title="Fullscreen (f)"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
     <button class="ib" id="lbClose" title="Close (esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
@@ -477,10 +674,26 @@ function render_login($error) { ?>
   <div class="progress" id="lbProg"></div>
 </div>
 
+<?php if ($IS_ADMIN): ?>
+<dialog id="sendDlg">
+  <h3 id="sendTitle">Send</h3>
+  <p id="sendNote">Share the photos straight from this device, or copy the links into a message or email.</p>
+  <textarea id="sendLinks" readonly></textarea>
+  <div class="row">
+    <button class="btn" type="button" id="sendClose">Close</button>
+    <a class="btn" id="sendEmail" href="#">Email links</a>
+    <button class="btn" type="button" id="sendCopy">Copy links</button>
+    <button class="btn" type="button" id="sendShare" hidden>Share…</button>
+  </div>
+</dialog>
+<?php endif ?>
 <script>
 (() => {
   const ITEMS = <?= json_encode($items, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) ?>;
   const SLIDE_MS = <?= (int)SLIDE_SECONDS * 1000 ?>;
+  const IS_ADMIN = <?= $IS_ADMIN ? 'true' : 'false' ?>;
+  const CSRF = <?= json_encode($IS_ADMIN ? $_SESSION['csrf'] : '') ?>;
+  const TITLE = <?= json_encode(SITE_TITLE, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP) ?>;
   const $ = id => document.getElementById(id);
 
   // ---- Grid videos behave like photos: muted, looping, playing only while on screen
@@ -501,6 +714,16 @@ function render_login($error) { ?>
   } else {
     tileVideos.forEach(v => { v.src = v.dataset.src; v.play().catch(() => {}); });
   }
+
+  // ---- Gallery / list switch for album folders (remembered on this device)
+  const segBtns = document.querySelectorAll('.seg button');
+  function setView(v) {
+    document.documentElement.dataset.view = v;
+    segBtns.forEach(b => b.setAttribute('aria-pressed', b.dataset.view === v));
+    try { localStorage.setItem('albumView', v); } catch (e) {}
+  }
+  segBtns.forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
+  if (segBtns.length) setView(document.documentElement.dataset.view || 'grid');
 
   if (!ITEMS.length) return;
 
@@ -597,7 +820,131 @@ function render_login($error) { ?>
   const prev = () => show(idx - 1);
 
   // ---- Controls
-  document.querySelectorAll('.tile').forEach(t => t.addEventListener('click', () => open(+t.dataset.i)));
+  document.querySelectorAll('.tile').forEach(t => t.addEventListener('click', () => {
+    if (selecting) toggleSel(t); else open(+t.dataset.i);
+  }));
+
+  // ---- Admin: select, send, delete
+  let selecting = false;
+  const selected = new Set();
+
+  function updateSel() {
+    $('selCount').textContent = selected.size + ' selected';
+    $('selSend').disabled = $('selDelete').disabled = !selected.size;
+    $('selAll').textContent = selected.size === ITEMS.length ? 'Select none' : 'Select all';
+  }
+  function toggleSel(t) {
+    const i = +t.dataset.i;
+    selected.has(i) ? selected.delete(i) : selected.add(i);
+    t.classList.toggle('sel', selected.has(i));
+    updateSel();
+  }
+  function setSelecting(on) {
+    selecting = on;
+    document.body.classList.toggle('selecting', on);
+    if (!on) { selected.clear(); document.querySelectorAll('.tile.sel').forEach(t => t.classList.remove('sel')); }
+    const hdr = document.querySelector('header');
+    document.body.style.setProperty('--hdr', hdr.offsetHeight + 'px');
+    updateSel();
+  }
+
+  async function deleteItems(list, afterIndex) {
+    const what = list.length === 1 ? `"${list[0].name}"` : `${list.length} items`;
+    if (!confirm(`Delete ${what} permanently? This can't be undone.`)) return;
+    const fd = new FormData();
+    fd.append('action', 'delete');
+    fd.append('csrf', CSRF);
+    list.forEach(it => fd.append('files[]', it.rel));
+    let res;
+    try {
+      const r = await fetch(location.pathname + location.search, { method: 'POST', body: fd, credentials: 'same-origin' });
+      res = await r.json();
+    } catch (e) {
+      alert('Delete failed: could not reach the server.');
+      return;
+    }
+    if (res.error) alert(res.error);
+    if (res.deleted) {
+      const url = location.pathname + location.search + (afterIndex != null ? '#' + (afterIndex + 1) : '');
+      history.replaceState(null, '', url);
+      location.reload();
+    }
+  }
+
+  const SHARE_LIMIT = 150 * 1024 * 1024; // don't load more than this into memory for the share sheet
+  let shareFiles = null;
+
+  async function sendItems(list) {
+    const dlg = $('sendDlg');
+    const urls = list.map(it => new URL(it.src, location.href).href);
+    const noun = list.every(it => it.type === 'video') ? 'video' : list.every(it => it.type === 'image') ? 'photo' : 'item';
+    const label = `${list.length} ${noun}${list.length === 1 ? '' : 's'}`;
+    $('sendTitle').textContent = 'Send ' + label;
+    $('sendLinks').value = urls.join('\n');
+    $('sendEmail').href = 'mailto:?subject=' + encodeURIComponent(`${label} from ${TITLE}`)
+      + '&body=' + encodeURIComponent(urls.join('\n'));
+    $('sendCopy').textContent = 'Copy links';
+    const shareBtn = $('sendShare');
+    shareBtn.hidden = true;
+    shareFiles = null;
+    dlg.showModal();
+
+    // Phones and some desktops can send the actual files (Messages, Mail, WhatsApp...).
+    // Load them first; the Share button needs a fresh tap once they are ready.
+    if (!navigator.canShare) return;
+    shareBtn.hidden = false; shareBtn.disabled = true; shareBtn.textContent = 'Preparing…';
+    try {
+      const files = []; let total = 0;
+      for (const it of list) {
+        const r = await fetch(it.src);
+        total += +(r.headers.get('content-length') || 0);
+        if (total > SHARE_LIMIT) { r.body?.cancel(); throw new Error('too big'); }
+        const b = await r.blob();
+        files.push(new File([b], it.name, { type: b.type || (it.type === 'video' ? 'video/mp4' : 'image/jpeg') }));
+      }
+      if (!dlg.open) return;
+      if (!navigator.canShare({ files })) throw new Error('unsupported');
+      shareFiles = files;
+      shareBtn.disabled = false; shareBtn.textContent = 'Share files…';
+    } catch (e) {
+      shareBtn.hidden = true;
+      $('sendNote').textContent = e.message === 'too big'
+        ? 'These files are too large to attach, so send the links instead.'
+        : 'Copy the links into a message or email.';
+    }
+  }
+
+  if (IS_ADMIN) {
+    $('selectBtn').onclick = () => setSelecting(!selecting);
+    $('selCancel').onclick = () => setSelecting(false);
+    $('selAll').onclick = () => {
+      const all = selected.size !== ITEMS.length;
+      document.querySelectorAll('.tile').forEach(t => {
+        const i = +t.dataset.i;
+        all ? selected.add(i) : selected.delete(i);
+        t.classList.toggle('sel', all);
+      });
+      updateSel();
+    };
+    const chosen = () => [...selected].sort((a, b) => a - b).map(i => ITEMS[i]);
+    $('selSend').onclick = () => sendItems(chosen());
+    $('selDelete').onclick = () => deleteItems(chosen());
+    $('lbSend').onclick = () => { setSlideshow(false); sendItems([ITEMS[idx]]); };
+    $('lbDelete').onclick = () => { setSlideshow(false); deleteItems([ITEMS[idx]], idx); };
+
+    $('sendClose').onclick = () => $('sendDlg').close();
+    $('sendDlg').addEventListener('close', () => { shareFiles = null; $('sendNote').textContent = 'Share the photos straight from this device, or copy the links into a message or email.'; });
+    $('sendCopy').onclick = async () => {
+      try { await navigator.clipboard.writeText($('sendLinks').value); }
+      catch (e) { $('sendLinks').select(); document.execCommand('copy'); }
+      $('sendCopy').textContent = 'Copied';
+    };
+    $('sendShare').onclick = async () => {
+      if (!shareFiles) return;
+      try { await navigator.share({ files: shareFiles, title: TITLE }); $('sendDlg').close(); }
+      catch (e) { if (e.name !== 'AbortError') alert('Sharing failed. Use the links instead.'); }
+    };
+  }
   $('playAll')?.addEventListener('click', () => open(0, true));
   $('lbNext').onclick = next;
   $('lbPrev').onclick = prev;
@@ -607,7 +954,7 @@ function render_login($error) { ?>
   stage.addEventListener('click', e => { if (e.target === stage) close(); });
 
   document.addEventListener('keydown', e => {
-    if (!lb.classList.contains('open')) return;
+    if (!lb.classList.contains('open') || $('sendDlg')?.open) return;
     const vid = stage.querySelector('video');
     switch (e.key) {
       case 'ArrowRight': next(); break;
@@ -616,6 +963,7 @@ function render_login($error) { ?>
       case ' ': e.preventDefault(); setSlideshow(!slideshow); break;
       case 'f': $('lbFs').click(); break;
       case 'm': if (vid) vid.muted = !vid.muted; break;
+      case 'Delete': if (IS_ADMIN) $('lbDelete').click(); break;
       default: return;
     }
     wake();
@@ -642,7 +990,7 @@ function render_login($error) { ?>
 
   // Open directly to an item from a shared link like ?album=X#5
   const n = parseInt(location.hash.slice(1), 10);
-  if (n >= 1 && n <= ITEMS.length) open(n - 1);
+  if (n >= 1) open(Math.min(n, ITEMS.length) - 1);
 })();
 </script>
 </body>
