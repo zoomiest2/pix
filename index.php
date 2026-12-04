@@ -63,6 +63,19 @@ function back_url() {
     return ($b !== '' && $b[0] === '?') ? $b : '?';
 }
 
+// First-time admin setup without a command line: turn a chosen password into the line for
+// config.php. This only displays text; it changes nothing, so it's safe to leave reachable.
+if ($action === 'makehash' && ADMIN_PASSWORD_HASH === '') {
+    $pw1 = (string)($_POST['password'] ?? '');
+    $pw2 = (string)($_POST['password2'] ?? '');
+    $setupError = $pw1 !== $pw2 ? "The passwords don't match."
+                : (strlen($pw1) < 8 ? 'Use at least 8 characters.' : '');
+    $setupLine = $setupError ? null
+               : "define('ADMIN_PASSWORD_HASH', " . var_export(password_hash($pw1, PASSWORD_DEFAULT), true) . ");";
+    render_login(false, true, ['error' => $setupError, 'line' => $setupLine]);
+    exit;
+}
+
 if ($action === 'login') {
     $pw = (string)($_POST['password'] ?? '');
     if (ADMIN_PASSWORD_HASH !== '' && password_verify($pw, ADMIN_PASSWORD_HASH)) {
@@ -391,7 +404,7 @@ function count_label($photos, $videos, $subs = 0) {
 }
 
 // ------------------------------------------------------------------ login page
-function render_login($error, $adminMode) {
+function render_login($error, $adminMode, $setup = null) {
     $back = (string)($_POST['back'] ?? $_GET['back'] ?? '?');
     if ($back === '' || $back[0] !== '?') $back = '?';
     $notSetUp = $adminMode && ADMIN_PASSWORD_HASH === '';
@@ -407,11 +420,39 @@ function render_login($error, $adminMode) {
   button{background:#e8e8e8;color:#111;border:0;cursor:pointer;font-weight:600}
   .err{color:#ff8a80;font-size:.9rem} .muted{color:#999;font-size:.9rem;margin:0}
   a{color:#bbb;font-size:.9rem;text-align:center} code{color:#ffd166}
+  textarea{font:12px ui-monospace,monospace;background:#111;color:#ffd166;border:1px solid #333;border-radius:8px;padding:.6rem;height:90px;resize:none}
+  ol{margin:0;padding-left:1.2rem;color:#ccc;font-size:.9rem;display:grid;gap:.4rem}
+  .wide{width:min(560px,92vw)}
 </style></head><body>
 <form method="post">
   <h1 style="margin:0 0 .25rem;font-size:1.3rem"><?= h(SITE_TITLE) ?></h1>
-  <?php if ($notSetUp): ?>
-    <p class="muted">Admin login isn't set up yet. On the server, run <code>./set-admin-password.sh</code> in the gallery folder.</p>
+  <?php if ($notSetUp && !empty($setup['line'])):
+      $hasConfig = is_file(__DIR__ . '/config.php');
+      $paste = $hasConfig ? $setup['line'] : "<?php\n" . $setup['line'] . "\n"; ?>
+    <p class="muted">Last step: save this in <code>config.php</code> using your host's File Manager.</p>
+    <ol>
+      <?php if ($hasConfig): ?>
+        <li>Open <code>config.php</code> (next to <code>index.php</code>) for editing.</li>
+        <li>Add this line at the end, on a line of its own:</li>
+      <?php else: ?>
+        <li>Create a new file named <code>config.php</code> in the same folder as <code>index.php</code>.</li>
+        <li>Put exactly this in it:</li>
+      <?php endif ?>
+    </ol>
+    <textarea readonly onfocus="this.select()"><?= h($paste) ?></textarea>
+    <button type="button" onclick="navigator.clipboard.writeText(this.previousElementSibling.value).then(()=>this.textContent='Copied')">Copy</button>
+    <ol start="3"><li>Save the file, then come back and log in with your new password.</li></ol>
+    <a href="?login=1">Go to admin login</a>
+    <script>document.querySelector('form').classList.add('wide')</script>
+  <?php elseif ($notSetUp): ?>
+    <p class="muted">Admin login isn't set up yet. Choose an admin password (at least 8 characters).</p>
+    <input type="hidden" name="action" value="makehash">
+    <input type="password" name="password" placeholder="New admin password" autocomplete="new-password" minlength="8" autofocus required>
+    <input type="password" name="password2" placeholder="Type it again" autocomplete="new-password" minlength="8" required>
+    <?php if (!empty($setup['error'])): ?><div class="err"><?= h($setup['error']) ?></div><?php endif ?>
+    <button>Continue</button>
+    <p class="muted">Nothing is saved yet: the next page shows a line to paste into <code>config.php</code>.
+      (With command-line access you can run <code>./set-admin-password.sh</code> instead.)</p>
   <?php else: ?>
     <?php if ($adminMode): ?><p class="muted">Admin login</p><?php endif ?>
     <input type="hidden" name="action" value="login">

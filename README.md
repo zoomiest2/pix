@@ -39,15 +39,20 @@ and a compact list of folder names. Each browser remembers the choice.
 ## Admin login (delete and send)
 Everyone else can view and download. The admin can also delete photos and videos, and send them to someone.
 
-1. Copy `set-admin-password.sh` to the server, into the gallery folder next to `index.php`.
-2. In that folder, run it and type a password (at least 8 characters):
+### Setting the admin password
+**On shared hosting (no command line needed):**
+1. In the gallery, tap the **lock icon** in the top-right corner.
+2. Choose a password (at least 8 characters) and press **Continue**. Nothing is saved yet.
+3. The page shows a short piece of text. In your host's **File Manager**, create a file named `config.php`
+   next to `index.php` and paste that text into it (or, if `config.php` already exists, add the line to the end).
+4. Go back to the lock icon and log in.
 
-       ./set-admin-password.sh
+Only a scrambled (hashed) form of the password is stored. To change the password, delete the
+`ADMIN_PASSWORD_HASH` line from `config.php` and repeat these steps.
 
-   It saves only a hash of the password, in `config.php`. Run it again to change the password.
-3. In the gallery, tap the **lock icon** in the top-right corner and log in.
+**With a command line:** run `./set-admin-password.sh` in the gallery folder instead. It writes `config.php` for you.
 
-Once you're logged in:
+### Using it
 - **One item:** open it, then use the **Send** (paper plane) or **Delete** (bin) button at the top.
   On a computer, the Delete key also works.
 - **Several items:** in an album, tap **Select**, tap the photos you want, then **Send** or **Delete**.
@@ -55,14 +60,14 @@ Once you're logged in:
   also appears, which attaches the actual photos to Messages, Mail, WhatsApp and so on.
 - **Delete** asks you to confirm, then removes the files from the server permanently.
 
-### Delete needs write permission
-The web server must be allowed to change the album folders. On an Ubuntu server with Apache, where the web server
-runs as `www-data`, this gives it access to the gallery folder, and to every folder you upload later:
+### If Delete says it couldn't remove files
+The web server needs permission to change the album folders.
+- **Shared hosting:** PHP normally runs as your own account, so this just works. If it doesn't, ask your host
+  whether PHP runs as your user. Don't set folders to 777.
+- **Your own Ubuntu server with Apache** (runs as `www-data`):
 
-    sudo setfacl -R -m u:www-data:rwX /path/to/clan
-    sudo setfacl -R -d -m u:www-data:rwX /path/to/clan
-
-(`sudo apt install acl` if `setfacl` is missing.) Without this, Delete reports which files it couldn't remove.
+      sudo setfacl -R -m u:www-data:rwX /path/to/clan
+      sudo setfacl -R -d -m u:www-data:rwX /path/to/clan
 
 ## Settings (config.php)
 `SITE_TITLE` (default "Jones Clan Albums"), `THUMB_SIZE`, `SLIDE_SECONDS`, `NEW_BADGE_DAYS`,
